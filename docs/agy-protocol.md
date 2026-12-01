@@ -1,3 +1,14 @@
+---
+title: agy / Cloud Code protocol notes
+type: reference
+created: 2026-10-22
+updated: 2026-12-01
+sources:
+  - code: src/agy_api.rs
+  - code: src/agy_store.rs
+verified_at: 5c6aff6
+---
+
 # agy / Cloud Code protocol notes
 
 What `paper-agy-switch` relies on when it reads quota. Captured from agy 1.4.4 (2026-10-22), re-checked against agy 1.5.12 (2026-11-19) and agy 1.5.20 (2026-12-01) by pointing

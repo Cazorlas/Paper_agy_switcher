@@ -89,7 +89,7 @@ struct Token<'a> {
 }
 
 #[derive(Serialize)]
-struct Blob<'a> { token: Token<'a>, auth_method: &'a str, id_token: &'a str }
+struct Blob<'a> { token: Token<'a>, auth_method: &'a str, id_token: &'a str, id_token_email: &'a str }
 
 pub(crate) async fn add_cmd(alias: Option<&str>, timeout_secs: u64, json: bool) -> Result<()> {
     if let Some(alias) = alias { profile::validate_alias(alias)?; }
@@ -135,10 +135,12 @@ pub(crate) async fn add_cmd(alias: Option<&str>, timeout_secs: u64, json: bool) 
     let id_token = required("id_token")?;
     let seconds = value["expires_in"].as_i64().filter(|s| *s > 0).context("invalid expires_in in Google token response")?;
     let expiry = chrono::Duration::try_seconds(seconds).and_then(|d| chrono::Utc::now().checked_add_signed(d)).context("token expiry out of range")?;
-    let blob = serde_json::to_vec(&Blob { token: Token { access_token, token_type: "Bearer", refresh_token,
-        expiry: expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), expires_in: seconds }, auth_method: "consumer", id_token })?;
-    let identity = agy_store::identity_of(&blob)?;
+    let token = Token { access_token, token_type: "Bearer", refresh_token,
+        expiry: expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true), expires_in: seconds };
+    let identity = agy_store::identity_of(&serde_json::to_vec(&serde_json::json!({ "id_token": id_token }))?)?;
     let email = identity.email.as_deref().context("Google id_token missing email")?;
+    // agy 1.5.20 reads the account email from id_token_email; older agy reads the id_token.
+    let blob = serde_json::to_vec(&Blob { token, auth_method: "consumer", id_token, id_token_email: email })?;
     let derived: String = email.split('@').next().unwrap_or("account").chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') { c } else { '_' }).take(64).collect();
     let derived = if derived.is_empty() || derived == "." || derived == ".." { "account" } else { &derived };

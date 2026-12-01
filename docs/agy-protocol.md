@@ -1,6 +1,6 @@
 # agy / Cloud Code protocol notes
 
-What `paper-agy-switch` relies on when it reads quota. Captured from agy 1.4.4 (2026-10-22), re-checked against agy 1.5.12 (2026-11-19) by pointing
+What `paper-agy-switch` relies on when it reads quota. Captured from agy 1.4.4 (2026-10-22), re-checked against agy 1.5.12 (2026-11-19) and agy 1.5.20 (2026-12-01) by pointing
 `CLOUD_CODE_URL` at a local recorder, then replaying the same calls with the same token.
 
 ## Hosts
@@ -27,8 +27,8 @@ All calls are `POST <base>/v1internal:<method>` with `Authorization: Bearer <acc
 
 ### agy CLI (`[quota] source = "cli"`, default)
 
-- User agent: `antigravity/cli/<agy version> (aidev_client; os_type=<windows|darwin|linux>; arch=<amd64|arm64>; cl=1024904911; auth_method=consumer)`. The `cl` value is the changelist of the fallback agy version (1.5.12; 1.4.4 sent `cl=1003595037`), so an older agy on PATH now sends a newer `cl`; the daily host accepted both on 2026-11-19.
-  `<agy version>` comes from `agy --version` on PATH (cached per process); it falls back to `1.5.12`.
+- User agent: `antigravity/cli/<agy version> (aidev_client; os_type=<windows|darwin|linux>; arch=<amd64|arm64>; cl=1031873201; auth_method=consumer)`. The `cl` value is the changelist of the fallback agy version (1.5.20; 1.5.12 sent `cl=1024904911`, 1.4.4 sent `cl=1003595037`), so an older agy on PATH now sends a newer `cl`; the daily host accepted all of them.
+  `<agy version>` comes from `agy --version` on PATH (cached per process); it falls back to `1.5.20`.
 - `loadCodeAssist` body, exactly: `{"metadata":{"ideType":"ANTIGRAVITY"}}`.
 - Daily host only. There is no fallback to prod, because prod would silently return the IDE quota.
 
@@ -65,5 +65,10 @@ IDE numbers, not what the agy CLI will actually enforce.
 
 - Windows Credential Manager target `gemini:antigravity` (generic credential) holds the login JSON.
   Switching accounts replaces that entry.
+- The login JSON is `{"token":{access_token,token_type,refresh_token,expiry,expires_in},"auth_method":"consumer",...}`.
+  Up to agy 1.5.12 the account is named by `id_token` (a Google JWT carrying `sub` and `email`). agy 1.5.20
+  writes no `id_token`; it writes `id_token_email` (the plain email) and `writer_id` instead, both optional
+  (`omitempty`). agy 1.5.20 still signs in with an older blob that has only `id_token` (checked 2026-12-01), so
+  this tool reads the email from either field and writes both when `add` creates a profile.
 - agy uses a credential file instead of the keyring only when the keyring times out. This tool can read and write
   that file store only when `PAPER_AGY_SWITCH_CREDENTIAL_FILE` points at it; `doctor` names the store in use.

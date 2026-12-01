@@ -159,7 +159,7 @@ fn happy_path_scopes_pkce_exact_blob_and_live_untouched() {
     let value: Value = serde_json::from_str(&blob).unwrap();
     let expiry = value["token"]["expiry"].as_str().unwrap();
     assert!(chrono::DateTime::parse_from_rfc3339(expiry).unwrap() > chrono::Utc::now());
-    assert_eq!(blob, format!("{{\"token\":{{\"access_token\":\"synthetic-access\",\"token_type\":\"Bearer\",\"refresh_token\":\"synthetic-refresh\",\"expiry\":\"{expiry}\",\"expires_in\":3600}},\"auth_method\":\"consumer\",\"id_token\":\"{}\"}}", id_token("new@example.com")));
+    assert_eq!(blob, format!("{{\"token\":{{\"access_token\":\"synthetic-access\",\"token_type\":\"Bearer\",\"refresh_token\":\"synthetic-refresh\",\"expiry\":\"{expiry}\",\"expires_in\":3600}},\"auth_method\":\"consumer\",\"id_token\":\"{}\",\"id_token_email\":\"new@example.com\"}}", id_token("new@example.com")));
     assert_eq!(agy_switch::agy_store::identity_of(blob.as_bytes()).unwrap().email.as_deref(), Some("new@example.com"));
     let calls = f.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);

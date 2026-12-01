@@ -370,3 +370,59 @@ fn safety_tests_never_spell_live_credential_target() {
         }
     }
 }
+
+// agy 1.5.20 writes the keyring without id_token: the email sits in id_token_email,
+// next to a writer_id, so there is no subject to compare.
+fn blob_v1520(email: &str, label: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "token": {
+            "access_token": format!("fake-access-{label}"),
+            "token_type": "Bearer",
+            "refresh_token": format!("fake-refresh-{label}"),
+            "expiry": "2030-01-01T01:00:00Z",
+            "expires_in": 3599
+        },
+        "auth_method": "consumer",
+        "id_token_email": email,
+        "writer_id": "fake-writer"
+    })).unwrap()
+}
+
+#[test]
+fn identity_reads_id_token_email_when_id_token_is_absent() {
+    assert_eq!(identity_of(&blob_v1520("A@x.com", "a")).unwrap(), Identity { sub: None, email: Some("A@x.com".into()) });
+}
+
+#[test]
+fn identity_ignores_empty_id_token_email() {
+    assert_eq!(identity_of(br#"{"token":{},"id_token_email":""}"#).unwrap(), Identity::default());
+}
+
+#[test]
+fn active_alias_matches_new_live_format_to_old_saved_profile() {
+    let f = Fixture::new(Some(blob_v1520("a@x.com", "fresh")));
+    f.seed("a", &blob("A", "a@x.com", "old"));
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    assert_eq!(f.store.active_alias().unwrap(), Some("a".into()));
+}
+
+#[test]
+fn switch_captures_new_live_format_into_its_profile() {
+    let fresh = blob_v1520("a@x.com", "fresh");
+    let b = blob("B", "b@x.com", "saved");
+    let f = Fixture::new(Some(fresh.clone()));
+    f.seed("a", &blob("A", "a@x.com", "old"));
+    f.seed("b", &b);
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: Some(alias) } if alias == "a"));
+    assert_eq!(f.saved("a"), fresh);
+    assert_eq!(f.live.read().unwrap(), Some(b));
+}
+
+#[test]
+fn save_current_updates_old_profile_from_new_live_format() {
+    let fresh = blob_v1520("a@x.com", "fresh");
+    let f = Fixture::new(Some(fresh.clone()));
+    f.seed("a", &blob("A", "a@x.com", "old"));
+    assert_eq!(f.store.save_current("a").unwrap(), SaveAction::Updated);
+    assert_eq!(f.saved("a"), fresh);
+}

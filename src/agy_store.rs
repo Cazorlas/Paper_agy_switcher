@@ -127,13 +127,15 @@ fn parse_blob(blob: &[u8]) -> Result<Value> {
 
 pub fn identity_of(blob: &[u8]) -> Result<Identity> {
     let value = parse_blob(blob)?;
-    let Some(token) = value.get("id_token") else { return Ok(Identity::default()); };
+    // agy 1.5.20 stopped writing id_token and keeps only the email, in id_token_email.
+    let plain_email = value.get("id_token_email").and_then(Value::as_str).filter(|email| !email.is_empty()).map(str::to_owned);
+    let Some(token) = value.get("id_token") else { return Ok(Identity { sub: None, email: plain_email }); };
     let token = token.as_str().context("credential id_token must be a string")?;
     let payload = token.split('.').nth(1).context("credential id_token has no JWT payload")?;
     let bytes = URL_SAFE_NO_PAD.decode(payload).map_err(|_| anyhow::anyhow!("credential JWT payload is not base64url"))?;
     let claims: Value = serde_json::from_slice(&bytes).map_err(|_| anyhow::anyhow!("credential JWT payload is not valid JSON"))?;
     let field = |name: &str| claims.get(name).and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
-    Ok(Identity { sub: field("sub"), email: field("email") })
+    Ok(Identity { sub: field("sub"), email: field("email").or(plain_email) })
 }
 
 pub fn same_account(a: &Identity, b: &Identity) -> bool {

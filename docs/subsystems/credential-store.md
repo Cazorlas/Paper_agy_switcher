@@ -2,7 +2,7 @@
 title: Credential store and account identity
 type: subsystem
 created: 2026-12-01
-updated: 2026-12-01
+updated: 2026-12-09
 sources:
   - code: src/agy_store.rs
   - code: src/commands/add.rs
@@ -61,12 +61,24 @@ So a new-format live blob (email only) still matches an old-format saved profile
 2. if the live blob is already the target account, saves the fresh live bytes into that
    profile and returns `AlreadyActive` without writing the live store;
 3. otherwise saves the live bytes into whichever profile matches the live identity
-   (`alias_for`, `src/agy_store.rs:238`), so the newest refresh token is not lost;
-4. writes the target blob and reads it back; a mismatch is an error
-   (`src/agy_store.rs:218`).
+   (`alias_for`), so the newest refresh token is not lost; when no profile matches, it
+   writes the live bytes verbatim to a new file under `<data dir>/recovered/`
+   (`store_recovered_blob`), named by UTC timestamp plus a counter, never by account, and
+   never over an earlier file. A failed recovery write aborts the switch before the live
+   store is touched. The path comes back as `Switched { recovered }`, and
+   `announce_switch` (`src/commands/profile.rs:13`) tells the user where it is;
+4. writes the target blob and reads it back. On a mismatch it writes the previous live
+   blob back and reads again: the error says `previous login restored` or
+   `could not restore the previous login`. With no previous live blob it only reports the
+   failure, with no further write.
 
 > ⚠️ Step 3 has to happen before step 4. agy rotates refresh tokens, and the live blob
 > is the only copy of the newest one. Overwriting it first loses that account's login.
+
+> ⚠️ A file in `recovered/` holds a live refresh token in plain JSON, exactly like a
+> profile's `credentials.json`. Nothing deletes these files. No command makes a recovered
+> login live again; to keep it, copy the file to `profiles/<alias>/credentials.json`,
+> then remove the recovered file.
 
 > ⚠️ A running agy process keeps the account it started with and writes it back into the
 > live store when it refreshes (about hourly), undoing a switch. Callers take

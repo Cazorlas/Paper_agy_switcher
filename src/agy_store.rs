@@ -174,7 +174,7 @@ pub struct AgyStore { profiles_dir: PathBuf, backend: Box<dyn CredentialBackend>
 #[derive(Debug, PartialEq, Eq)]
 pub enum SaveAction { Created, Updated }
 #[derive(Debug, PartialEq, Eq)]
-pub enum SwitchOutcome { Switched { captured: Option<String> }, AlreadyActive }
+pub enum SwitchOutcome { Switched { captured: Option<String>, recovered: Option<PathBuf> }, AlreadyActive }
 
 impl AgyStore {
     pub fn new(profiles_dir: PathBuf, backend: Box<dyn CredentialBackend>) -> Self { Self { profiles_dir, backend } }
@@ -203,6 +203,7 @@ impl AgyStore {
         let target_identity = identity_of(&target)?;
         let live = self.read_live()?;
         let mut captured = None;
+        let mut recovered = None;
         if let Some(live) = &live {
             let identity = identity_of(live)?;
             if same_account(&identity, &target_identity) {
@@ -212,11 +213,34 @@ impl AgyStore {
             if let Some(alias) = self.alias_for(&identity)? {
                 self.store_profile_blob(&alias, live)?;
                 captured = Some(alias);
+            } else {
+                // No profile holds this login: keep its bytes before the live store is overwritten.
+                recovered = Some(self.store_recovered_blob(live).context("keeping the unsaved live login; switch aborted")?);
             }
         }
         self.backend.write(&target)?;
-        if self.backend.read()?.as_deref() != Some(target.as_slice()) { bail!("credential verification failed after switching accounts"); }
-        Ok(SwitchOutcome::Switched { captured })
+        if self.backend.read()?.as_deref() != Some(target.as_slice()) {
+            let Some(previous) = &live else { bail!("credential verification failed after switching accounts"); };
+            let restored = self.backend.write(previous).is_ok()
+                && self.backend.read().ok().flatten().as_deref() == Some(previous.as_slice());
+            if restored { bail!("credential verification failed after switching accounts; previous login restored"); }
+            bail!("credential verification failed after switching accounts; could not restore the previous login");
+        }
+        Ok(SwitchOutcome::Switched { captured, recovered })
+    }
+
+    /// Writes an unsaved live login to a new file under `<profiles dir parent>/recovered/`.
+    /// The name is a UTC timestamp plus a counter, never the account, and never reuses a name.
+    fn store_recovered_blob(&self, blob: &[u8]) -> Result<PathBuf> {
+        let dir = self.profiles_dir.parent().context("profiles directory has no parent")?.join("recovered");
+        let stamp = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
+        for counter in 1..=1000u32 {
+            let path = dir.join(format!("{stamp}-{counter}.json"));
+            if path.try_exists().context("checking recovered login path")? { continue; }
+            crate::auth::atomic_write_private(&path, blob)?;
+            return Ok(path);
+        }
+        bail!("no free file name for the recovered login")
     }
 
     pub fn active_alias(&self) -> Result<Option<String>> {

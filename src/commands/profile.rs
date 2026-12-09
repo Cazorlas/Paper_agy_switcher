@@ -15,8 +15,11 @@ pub(crate) fn announce_switch(alias: &str, result: &agy_store::SwitchOutcome) ->
     let identity = agy_store::identity_of(&store.profile_blob(alias)?)?;
     let email = identity.email.as_deref().unwrap_or("unknown email");
     match result {
-        agy_store::SwitchOutcome::Switched { .. } => {
+        agy_store::SwitchOutcome::Switched { recovered, .. } => {
             output::user_println(&format!("Switched to {alias} ({email})."));
+            if let Some(path) = recovered {
+                output::user_println(&format!("The previous login had no saved profile; it was kept at {}. To keep it as a profile, copy that file to profiles/<alias>/credentials.json in the paper-agy-switch data folder.", path.display()));
+            }
             output::user_println(&color::dim("Running agy sessions and the Antigravity app may keep the previous account until restarted."));
         }
         agy_store::SwitchOutcome::AlreadyActive => output::user_println(&format!("{alias} ({email}) is already active.")),
@@ -45,9 +48,13 @@ pub(crate) async fn use_cmd(alias: Option<&str>, json_mode: bool, restart_agy: b
     let running = crate::running_agy::list()?;
     let stopped = if restart_agy { crate::running_agy::restart(&running)? } else { Vec::new() };
     if json_mode {
+        let recovered = match &result {
+            agy_store::SwitchOutcome::Switched { recovered: Some(path), .. } => Some(path.display().to_string()),
+            _ => None,
+        };
         output::print_json(&json!({"ok":true,"alias":alias,"running_agy":running.iter().map(|p| json!({"pid":p.pid,"parent":p.parent})).collect::<Vec<_>>(),"stopped_agy":stopped,"action":match result {
             agy_store::SwitchOutcome::AlreadyActive => "already_active", _ => "switched"
-        }}));
+        },"recovered":recovered}));
     }
     announce_switch(&alias, &result)
 }

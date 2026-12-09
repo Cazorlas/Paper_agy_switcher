@@ -48,13 +48,20 @@ struct MemoryCredential(Arc<Mutex<LiveState>>);
 struct LiveState {
     blob: Option<Vec<u8>>,
     writes: usize,
+    // Fault injection: while > 0, `write` stores garbage instead of the blob.
+    corrupt_writes: usize,
 }
 
 impl CredentialBackend for MemoryCredential {
     fn read(&self) -> anyhow::Result<Option<Vec<u8>>> { Ok(self.0.lock().unwrap().blob.clone()) }
     fn write(&self, blob: &[u8]) -> anyhow::Result<()> {
         let mut state = self.0.lock().unwrap();
-        state.blob = Some(blob.to_vec());
+        if state.corrupt_writes > 0 {
+            state.corrupt_writes -= 1;
+            state.blob = Some(b"garbage".to_vec());
+        } else {
+            state.blob = Some(blob.to_vec());
+        }
         state.writes += 1;
         Ok(())
     }
@@ -73,7 +80,7 @@ impl Fixture {
         let root = temp_dir();
         let profiles = root.path().join("profiles");
         fs::create_dir(&profiles).unwrap();
-        let backend = MemoryCredential(Arc::new(Mutex::new(LiveState { blob: live, writes: 0 })));
+        let backend = MemoryCredential(Arc::new(Mutex::new(LiveState { blob: live, writes: 0, corrupt_writes: 0 })));
         let store = AgyStore::new(profiles.clone(), Box::new(backend.clone()));
         Self { root, profiles, live: backend, store }
     }
@@ -81,6 +88,18 @@ impl Fixture {
         let dir = self.profiles.join(alias);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("credentials.json"), bytes).unwrap();
+    }
+    fn corrupt_next_writes(&self, count: usize) {
+        self.live.0.lock().unwrap().corrupt_writes = count;
+    }
+    fn set_live(&self, bytes: &[u8]) {
+        self.live.0.lock().unwrap().blob = Some(bytes.to_vec());
+    }
+    fn writes(&self) -> usize {
+        self.live.0.lock().unwrap().writes
+    }
+    fn recovered_dir(&self) -> PathBuf {
+        self.root.path().join("recovered")
     }
     fn saved(&self, alias: &str) -> Vec<u8> {
         fs::read(self.profiles.join(alias).join("credentials.json")).unwrap()
@@ -251,7 +270,7 @@ fn switch_captures_fresh_live_bytes_before_replacing_live() {
     let f = Fixture::new(Some(fresh.clone()));
     f.seed("a", &blob("A", "a@x.com", "old"));
     f.seed("b", &b);
-    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: Some(alias) } if alias == "a"));
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: Some(alias), recovered: None } if alias == "a"));
     assert_eq!(f.live.read().unwrap(), Some(b.clone()));
     assert_eq!(f.saved("a"), fresh);
     assert_eq!(f.saved("b"), b);
@@ -275,9 +294,96 @@ fn switch_unsaved_live_account_leaves_all_profiles_unchanged() {
     f.seed("a", &blob("A", "a@x.com", "saved"));
     f.seed("b", &b);
     let before = f.snapshot();
-    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: None }));
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: None, recovered: Some(_) }));
     assert_eq!(f.live.read().unwrap(), Some(b));
     assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn switch_keeps_unsaved_live_login_in_recovered_dir() {
+    let c = blob("C", "c@x.com", "unsaved");
+    let b = blob("B", "b@x.com", "saved");
+    let f = Fixture::new(Some(c.clone()));
+    f.seed("a", &blob("A", "a@x.com", "saved"));
+    f.seed("b", &b);
+    let before = f.snapshot();
+    let SwitchOutcome::Switched { captured: None, recovered: Some(path) } = f.store.switch_to("b").unwrap() else {
+        panic!("unsaved live login must be recovered");
+    };
+    assert!(path.starts_with(f.recovered_dir()), "{}", path.display());
+    assert_eq!(fs::read(&path).unwrap(), c);
+    assert_eq!(f.live.read().unwrap(), Some(b));
+    assert_eq!(f.snapshot(), before);
+}
+
+#[test]
+fn switch_from_saved_live_login_writes_no_recovery_file() {
+    let f = Fixture::new(Some(blob("A", "a@x.com", "fresh")));
+    f.seed("a", &blob("A", "a@x.com", "old"));
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { recovered: None, .. }));
+    assert!(!f.recovered_dir().exists());
+}
+
+#[test]
+fn switch_without_live_login_writes_no_recovery_file() {
+    let f = Fixture::new(None);
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: None, recovered: None }));
+    assert!(!f.recovered_dir().exists());
+}
+
+#[test]
+fn switch_restores_previous_login_when_verification_fails() {
+    let a = blob("A", "a@x.com", "live");
+    let f = Fixture::new(Some(a.clone()));
+    f.seed("a", &a);
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    f.corrupt_next_writes(1);
+    let error = f.store.switch_to("b").err().expect("verification failure must be an error");
+    assert!(format!("{error:#}").contains("previous login restored"), "{error:#}");
+    assert_eq!(f.live.read().unwrap(), Some(a));
+    assert_eq!(f.writes(), 2);
+}
+
+#[test]
+fn switch_reports_failed_restore() {
+    let a = blob("A", "a@x.com", "live");
+    let f = Fixture::new(Some(a.clone()));
+    f.seed("a", &a);
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    f.corrupt_next_writes(2);
+    let error = f.store.switch_to("b").err().expect("verification failure must be an error");
+    assert!(format!("{error:#}").contains("could not restore the previous login"), "{error:#}");
+    assert_eq!(f.writes(), 2);
+}
+
+#[test]
+fn switch_without_previous_login_fails_without_restore() {
+    let f = Fixture::new(None);
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    f.corrupt_next_writes(1);
+    let error = f.store.switch_to("b").err().expect("verification failure must be an error");
+    assert!(!format!("{error:#}").contains("restored"), "{error:#}");
+    assert_eq!(f.writes(), 1);
+}
+
+#[test]
+fn recovered_file_never_overwrites_an_earlier_one() {
+    let c = blob("C", "c@x.com", "unsaved");
+    let f = Fixture::new(Some(c.clone()));
+    f.seed("a", &blob("A", "a@x.com", "saved"));
+    f.seed("b", &blob("B", "b@x.com", "saved"));
+    let SwitchOutcome::Switched { recovered: Some(first), .. } = f.store.switch_to("b").unwrap() else {
+        panic!("first switch must recover the unsaved login");
+    };
+    f.set_live(&c);
+    let SwitchOutcome::Switched { recovered: Some(second), .. } = f.store.switch_to("b").unwrap() else {
+        panic!("second switch must recover the unsaved login");
+    };
+    assert_ne!(first, second);
+    assert_eq!(fs::read(&first).unwrap(), c);
+    assert_eq!(fs::read(&second).unwrap(), c);
 }
 
 #[test]
@@ -413,7 +519,7 @@ fn switch_captures_new_live_format_into_its_profile() {
     let f = Fixture::new(Some(fresh.clone()));
     f.seed("a", &blob("A", "a@x.com", "old"));
     f.seed("b", &b);
-    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: Some(alias) } if alias == "a"));
+    assert!(matches!(f.store.switch_to("b").unwrap(), SwitchOutcome::Switched { captured: Some(alias), recovered: None } if alias == "a"));
     assert_eq!(f.saved("a"), fresh);
     assert_eq!(f.live.read().unwrap(), Some(b));
 }

@@ -26,6 +26,16 @@
 <p class="sub">Multi-account switcher for Google Antigravity (agy CLI and desktop 2.x). Newest entry first.</p>
 
 <article>
+<h2>2026-12-09 - Safe switch: keep unsaved logins, restore on failed verify, v0.1.7 (collab session 20261209-094741-safe-switch)</h2>
+<p>Plan: after auditing agy-context-dashboard (read-only; not malicious, risky by design), adopt its switch safety. <code>switch_to</code> lost a live login that had no profile, and left a broken live login when read-back verification failed. Codex was out of weekly quota and the Antigravity takeover had an invalid model name, so the Claude worker did both turns.</p>
+<table>
+<tr><td>T1</td><td class="s ok">done</td><td>Red: 7 new tests in <code>tests/agy_store.rs</code> plus a fault-injecting backend; 8x E0026 on the missing <code>recovered</code> field (run by A). Locked at ea5ea09.</td></tr>
+<tr><td>T2</td><td class="s ok">done</td><td>Green: unsaved live login copied to <code>recovered/&lt;UTC&gt;-&lt;n&gt;.json</code> before the live write; failed verify writes the previous login back; <code>use</code> prints and JSON-reports the path; credential-store page updated. Full suite green (agy_store 40/40), locked tests unchanged. A reworded the recovery hint.</td></tr>
+<tr><td>Release</td><td class="s ok">done</td><td>Bumped to 0.1.7; merged to main, pushed with tag v0.1.7 (release workflow builds and publishes npm).</td></tr>
+</table>
+</article>
+
+<article>
 <h2>2026-10-21 - Build v0.1.0 from the Claude-switcher skeleton (collab session 20261021-112844-agy-switch)</h2>
 <p>Plan: study Cockpit Tools (behaviour spec only; it ships no license) and fork Paper.Claude-switcher. The live login is the
 Windows Credential Manager entry <code>gemini:antigravity</code>; quota comes from Cloud Code

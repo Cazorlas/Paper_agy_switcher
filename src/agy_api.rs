@@ -49,7 +49,7 @@ pub enum ApiError {
     #[error("forbidden: {message}")]
     Forbidden { message: String, validation_url: Option<String> },
     #[error("rate limited")]
-    RateLimited,
+    RateLimited { retry_after: Option<u64> },
     #[error("HTTP {status}: {body}")]
     Http { status: u16, body: String },
     #[error("network: {0}")]
@@ -103,8 +103,12 @@ pub fn parse_load_code_assist(v: &Value) -> CodeAssist {
     }
 }
 
+/// Unix time of 2000-01-01; earlier resets (e.g. 1970) mean the window has not started.
+const MIN_RESET_TIME: i64 = 946_684_800;
+
 fn reset_time(v: &Value) -> Option<i64> {
     chrono::DateTime::parse_from_rfc3339(v.as_str()?).ok().map(|time| time.timestamp())
+        .filter(|&time| time >= MIN_RESET_TIME)
 }
 
 pub fn parse_models(v: &Value) -> Vec<ModelQuota> {
@@ -113,7 +117,7 @@ pub fn parse_models(v: &Value) -> Vec<ModelQuota> {
         .filter_map(|(id, model)| {
             let quota = &model["quotaInfo"];
             let remaining = quota["remainingFraction"].as_f64()
-                .or_else(|| quota["resetTime"].as_str().map(|_| 0.0))?;
+                .or_else(|| reset_time(&quota["resetTime"]).map(|_| 0.0))?;
             Some(ModelQuota {
                 id: id.clone(),
                 display_name: model["displayName"].as_str().map(str::to_owned),
@@ -162,12 +166,25 @@ fn safe_text(text: &str, token: &str) -> String {
     text.chars().take(300).collect()
 }
 
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+}
+
 async fn response_json(response: reqwest::Response, token: &str) -> Result<Value, ApiError> {
     let status = response.status().as_u16();
     // These statuses need no server-supplied diagnostics.
     match status {
         401 => return Err(ApiError::Unauthorized),
-        429 => return Err(ApiError::RateLimited),
+        429 => {
+            let retry_after = parse_retry_after(response.headers());
+            return Err(ApiError::RateLimited { retry_after });
+        }
         _ => {}
     }
     let bytes = response.bytes().await.map_err(network_error)?;
@@ -211,6 +228,10 @@ fn can_fallback(error: &ApiError) -> bool {
     matches!(error, ApiError::Network(_) | ApiError::Http { status: 404 | 500..=599, .. })
 }
 
+fn is_transient(error: &ApiError) -> bool {
+    matches!(error, ApiError::Network(_) | ApiError::Http { status: 500..=599, .. })
+}
+
 async fn cloudcode(
     client: &reqwest::Client,
     base: &str,
@@ -225,6 +246,29 @@ async fn cloudcode(
         .json(body)
         .send().await.map_err(network_error)?;
     response_json(response, token).await
+}
+
+async fn cloudcode_with_retry(
+    client: &reqwest::Client,
+    base: &str,
+    route: &str,
+    token: &str,
+    user_agent: &str,
+    body: &Value,
+    retry: bool,
+) -> Result<Value, ApiError> {
+    const BACKOFFS_MS: [u64; 2] = [200, 600];
+    let mut attempt = 0;
+    loop {
+        match cloudcode(client, base, route, token, user_agent, body).await {
+            Ok(value) => return Ok(value),
+            Err(error) if retry && is_transient(&error) && attempt < BACKOFFS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(BACKOFFS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Version of the `agy` on PATH (`agy --version`), or the version the protocol was captured from.
@@ -271,7 +315,8 @@ pub async fn fetch_quota(
     let bases = if ep.source == QuotaSource::Cli { &ep.bases[..ep.bases.len().min(1)] } else { &ep.bases };
     let mut last_error = ApiError::Network("no Cloud Code endpoints configured".into());
     for (index, base) in bases.iter().enumerate() {
-        let load = match cloudcode(client, base, "loadCodeAssist", access_token, &user_agent, &load_body).await {
+        let is_last = index + 1 == bases.len();
+        let load = match cloudcode_with_retry(client, base, "loadCodeAssist", access_token, &user_agent, &load_body, is_last).await {
             Ok(load) => load,
             Err(error) if can_fallback(&error) => { last_error = error; continue; }
             Err(error) => return Err(error),
@@ -279,7 +324,7 @@ pub async fn fetch_quota(
         let code_assist = parse_load_code_assist(&load);
         let body = code_assist.project.as_ref().map(|project| json!({"project": project}))
             .unwrap_or_else(|| json!({}));
-        let models = match cloudcode(client, base, "fetchAvailableModels", access_token, &user_agent, &body).await {
+        let models = match cloudcode_with_retry(client, base, "fetchAvailableModels", access_token, &user_agent, &body, is_last).await {
             Ok(models) => parse_models(&models),
             Err(error) if can_fallback(&error) => { last_error = error; continue; }
             Err(error) => return Err(error),
@@ -290,7 +335,7 @@ pub async fn fetch_quota(
         for summary_base in &bases[index..] {
             match cloudcode(client, summary_base, "retrieveUserQuotaSummary", access_token, &user_agent, &body).await {
                 Ok(summary) => { buckets = parse_summary(&summary); break; }
-                Err(ApiError::RateLimited) => return Err(ApiError::RateLimited),
+                Err(error @ ApiError::RateLimited { .. }) => return Err(error),
                 Err(error) if can_fallback(&error) => continue,
                 Err(_) => break,
             }

@@ -63,6 +63,9 @@ struct CacheFile {
     /// Tracks the last time each profile was selected by `use` (unix seconds).
     #[serde(default)]
     last_used: HashMap<String, i64>,
+    /// Per-key rate-limit cooldown expiry timestamps (unix seconds).
+    #[serde(default)]
+    cooldowns: HashMap<String, u64>,
 }
 
 fn cache_path() -> Result<PathBuf> {
@@ -255,6 +258,43 @@ pub fn get(alias: &str) -> Option<UsageInfo> {
     }
 }
 
+/// Get cached usage for an alias, ignoring the TTL.
+pub fn get_stale(alias: &str) -> Option<UsageInfo> {
+    match with_cache_lock(|| Ok(load_cache().entries.get(alias).map(from_entry))) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!("Failed to read stale cache for {alias}: {err}");
+            None
+        }
+    }
+}
+
+/// Record a rate-limit cooldown for `key` until `until_unix_secs` (unix seconds).
+pub fn set_cooldown(key: &str, until_unix_secs: u64) {
+    if let Err(err) = with_cache_lock(|| {
+        let mut cache = load_cache();
+        cache.cooldowns.insert(key.to_string(), until_unix_secs);
+        save_cache(&cache)
+    }) {
+        tracing::warn!("Failed to write cooldown for {key}: {err}");
+    }
+}
+
+/// Return the cooldown expiry (unix seconds) for `key` while it is still in the future.
+pub fn cooldown_until(key: &str) -> Option<u64> {
+    match with_cache_lock(|| {
+        let cache = load_cache();
+        let now = now_secs();
+        Ok(cache.cooldowns.get(key).copied().filter(|&until| until > now))
+    }) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!("Failed to read cooldown for {key}: {err}");
+            None
+        }
+    }
+}
+
 /// Store usage result in cache.
 pub fn put(alias: &str, usage: &UsageInfo) {
     if let Err(err) = with_cache_lock(|| {
@@ -262,6 +302,7 @@ pub fn put(alias: &str, usage: &UsageInfo) {
         let mut entry = to_entry(usage);
         entry.api_ts = Some(entry.ts);
         cache.entries.insert(alias.to_string(), entry);
+        cache.cooldowns.remove(alias);
         save_cache(&cache)
     }) {
         tracing::warn!("Failed to write cache: {err}");
@@ -507,5 +548,104 @@ mod tests {
         let window = model.secondary.as_ref().expect("weekly window kept");
         assert_eq!(window.used_percent, Some(100.0));
         assert_eq!(window.resets_at, Some(999));
+    }
+
+    struct IsolatedHome {
+        _dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl IsolatedHome {
+        fn new() -> Self {
+            let lock = crate::profile::TEST_ENV_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir_in(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"),
+            )
+            .unwrap();
+            let previous = std::env::var_os("PAPER_AGY_SWITCH_HOME");
+            unsafe {
+                std::env::set_var("PAPER_AGY_SWITCH_HOME", dir.path());
+            }
+            Self {
+                _dir: dir,
+                previous,
+                _lock: lock,
+            }
+        }
+    }
+
+    impl Drop for IsolatedHome {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("PAPER_AGY_SWITCH_HOME", value),
+                    None => std::env::remove_var("PAPER_AGY_SWITCH_HOME"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cooldown_set_get_expire_and_put_clears() {
+        let _home = IsolatedHome::new();
+
+        // A cache JSON written before `cooldowns` existed must still deserialize.
+        let legacy: CacheFile = serde_json::from_value(json!({
+            "entries": {},
+            "last_used": { "a": 42 }
+        }))
+        .unwrap();
+        assert_eq!(legacy.last_used.get("a"), Some(&42));
+        assert!(legacy.cooldowns.is_empty());
+
+        let k = "quota:cli:work";
+        let now = now_secs();
+        set_cooldown(k, now + 100);
+        assert_eq!(cooldown_until(k), Some(now + 100));
+
+        set_cooldown(k, now.saturating_sub(1));
+        assert_eq!(cooldown_until(k), None);
+
+        set_cooldown(k, now + 100);
+        assert_eq!(cooldown_until(k), Some(now + 100));
+        put(
+            k,
+            &UsageInfo {
+                fetched_at: Some(now as i64),
+                ..Default::default()
+            },
+        );
+        assert_eq!(cooldown_until(k), None);
+    }
+
+    #[test]
+    fn get_stale_ignores_ttl() {
+        let _home = IsolatedHome::new();
+        let k = "quota:cli:stale";
+        let old_ts = now_secs().saturating_sub(ttl().max(ENDPOINT_REFRESH_SECS) + 120);
+        let usage = UsageInfo {
+            fetched_at: Some(old_ts as i64),
+            plan_type: Some("g1-pro-tier".into()),
+            primary: Some(crate::usage::WindowUsage {
+                used_percent: Some(42.5),
+                window_minutes: Some(300),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        put(k, &usage);
+
+        assert!(get(k).is_none(), "expired entry should be None from get");
+        let stale = get_stale(k).expect("expired entry should be Some from get_stale");
+        assert_eq!(stale.plan_type.as_deref(), Some("g1-pro-tier"));
+        assert_eq!(
+            stale.primary.as_ref().and_then(|w| w.used_percent),
+            Some(42.5)
+        );
+        assert_eq!(stale.fetched_at, Some(old_ts as i64));
+        assert!(get_stale("quota:cli:missing").is_none());
     }
 }

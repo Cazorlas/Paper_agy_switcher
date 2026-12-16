@@ -2,11 +2,13 @@
 title: agy / Cloud Code protocol notes
 type: reference
 created: 2026-10-22
-updated: 2026-12-01
+updated: 2026-12-16
 sources:
   - code: src/agy_api.rs
   - code: src/agy_store.rs
-verified_at: 5c6aff6
+  - code: src/agy_usage.rs
+  - code: src/cache.rs
+verified_at: bef6432
 ---
 
 # agy / Cloud Code protocol notes
@@ -42,6 +44,7 @@ All calls are `POST <base>/v1internal:<method>` with `Authorization: Bearer <acc
   `<agy version>` comes from `agy --version` on PATH (cached per process); it falls back to `1.5.20`.
 - `loadCodeAssist` body, exactly: `{"metadata":{"ideType":"ANTIGRAVITY"}}`.
 - Daily host only. There is no fallback to prod, because prod would silently return the IDE quota.
+- A network error or 5xx from `loadCodeAssist` or `fetchAvailableModels` on the last (here, only) host is retried twice, after 200 ms and 600 ms. `retrieveUserQuotaSummary` is not retried.
 
 ### Antigravity IDE (`[quota] source = "ide"`)
 
@@ -58,6 +61,11 @@ All calls are `POST <base>/v1internal:<method>` with `Authorization: Bearer <acc
 ```
 
 `remainingFraction` is 0..1 (the tool shows it as a percentage). Windows seen: weekly and 5-hour, per group.
+A `resetTime` before 2000-01-01 (e.g. `1970-01-01T00:00:00Z`, which `agy usage --json` can report for a window that has not started) is read as no reset time. A model with no `remainingFraction` counts as exhausted only when its `resetTime` is a real one.
+
+## Rate limits (429)
+
+A 429 from any route stops the fetch, with no fallback to another host. The `Retry-After` header, when it is whole seconds, sets a per-account cooldown in `cache.json` (`cooldowns`, keyed like the quota entry). The cooldown lasts that many seconds clamped to 60..3600, or 300 s when the header is missing or an HTTP-date. During the cooldown, quota reads for that account make no network call, even with `--force` or from `auto`. They return the last cached reading whatever its age, or the error "rate limited; retry after <n>s" when there is none. A successful fetch clears the cooldown.
 
 ## CLI quota differs from IDE quota
 

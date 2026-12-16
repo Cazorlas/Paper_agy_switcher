@@ -11,8 +11,11 @@ use std::sync::{Arc, Mutex};
 use axum::{
     Router,
     extract::State,
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{
+        HeaderMap, StatusCode,
+        header::{HeaderName, HeaderValue},
+    },
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde_json::{Value, json};
@@ -35,6 +38,7 @@ pub struct MockServer {
 #[derive(Clone)]
 pub enum MockResponse {
     Json(StatusCode, Value),
+    JsonWithHeaders(StatusCode, Value, Vec<(String, String)>),
     Text(StatusCode, String),
 }
 
@@ -43,8 +47,37 @@ impl MockResponse {
         Self::Json(status, body)
     }
 
+    pub fn json_with_headers(status: StatusCode, body: Value, headers: &[(&str, &str)]) -> Self {
+        Self::JsonWithHeaders(
+            status,
+            body,
+            headers
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect(),
+        )
+    }
+
     pub fn text(status: StatusCode, body: impl Into<String>) -> Self {
         Self::Text(status, body.into())
+    }
+}
+
+impl IntoResponse for MockResponse {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Json(status, body) => (status, axum::Json(body)).into_response(),
+            Self::JsonWithHeaders(status, body, headers) => {
+                let mut response = (status, axum::Json(body)).into_response();
+                for (name, value) in headers {
+                    let name = HeaderName::from_bytes(name.as_bytes()).unwrap();
+                    let value = HeaderValue::from_str(&value).unwrap();
+                    response.headers_mut().append(name, value);
+                }
+                response
+            }
+            Self::Text(status, body) => (status, body).into_response(),
+        }
     }
 }
 
@@ -261,10 +294,7 @@ async fn usage_handler(State(state): State<SharedState>, headers: HeaderMap) -> 
     ts.cursor += 1;
     ts.requests += 1;
 
-    match response {
-        MockResponse::Json(status, body) => (status, axum::Json(body)).into_response(),
-        MockResponse::Text(status, body) => (status, body).into_response(),
-    }
+    response.into_response()
 }
 
 /// POST /oauth/token handler — mock token refresh.

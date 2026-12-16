@@ -1,6 +1,8 @@
 //! RED contract for the Antigravity CLI. All credentials are synthetic.
 #[path = "mock/agy_cli.rs"]
 mod mock;
+#[path = "mock/mod.rs"]
+mod agy_mock;
 
 use std::fs;
 use std::io::Read;
@@ -442,4 +444,99 @@ async fn row21_disabled_window_is_off_in_table_and_flagged_in_json() {
         let line = stdout.lines().find(|line| line.contains(email)).unwrap();
         assert!(line.contains("off ↻"), "{line}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_cli_cooldown_serves_stale_and_skips_network() {
+    let f = Fixture::new().await;
+    fs::write(f.path("live.json"), &f.a).unwrap();
+    f.profile("a", &f.a);
+
+    // 1. First list gets real quota and populates app/cache.json.
+    let first = rows(&f.run(&["list", "--json"]));
+    let a1 = row(&first, "a");
+    assert!(a1.get("error").is_none_or(Value::is_null), "{a1}");
+    used(&a1["usage"]["primary"]["used_percent"], 80.0);
+    used(&a1["usage"]["secondary"]["used_percent"], 20.0);
+    used(&a1["usage"]["gemini"]["primary"]["used_percent"], 10.0);
+    used(&a1["usage"]["gemini"]["secondary"]["used_percent"], 20.0);
+
+    // 2. Make the cached entry stale so the next list must call Cloud Code.
+    let cache_path = f.path("app/cache.json");
+    let mut cache_json: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    let entries = cache_json["entries"]
+        .as_object_mut()
+        .expect("cache entries map");
+    assert!(!entries.is_empty(), "first list must populate app/cache.json");
+    for entry in entries.values_mut() {
+        entry["ts"] = json!(1);
+        entry["api_ts"] = json!(1);
+    }
+    fs::write(&cache_path, serde_json::to_vec(&cache_json).unwrap()).unwrap();
+
+    // 3. Script a Cloud Code mock answering LOAD 429 with Retry-After: 120.
+    let rate_limited = agy_mock::agy::AgyServer::start(vec![(
+        agy_mock::agy::LOAD,
+        vec![agy_mock::MockResponse::json_with_headers(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            json!({}),
+            &[("retry-after", "120")],
+        )],
+    )])
+    .await;
+    let run_against_429 = |args: &[&str]| {
+        output_with_timeout(
+            f.command(args)
+                .env("PAPER_AGY_SWITCH_CLOUDCODE_URL", &rate_limited.base),
+        )
+    };
+
+    // 4. Second list hits 429, records cooldown, and returns the earlier cached numbers.
+    let second = rows(&run_against_429(&["list", "--json"]));
+    let a2 = row(&second, "a");
+    assert!(
+        a2.get("error").is_none_or(Value::is_null),
+        "expected stale cache on 429, not error: {a2}"
+    );
+    used(&a2["usage"]["primary"]["used_percent"], 80.0);
+    used(&a2["usage"]["secondary"]["used_percent"], 20.0);
+    used(&a2["usage"]["gemini"]["primary"]["used_percent"], 10.0);
+    used(&a2["usage"]["gemini"]["secondary"]["used_percent"], 20.0);
+    let calls_after_second = rate_limited.calls().len();
+    assert_eq!(
+        calls_after_second,
+        1,
+        "expected 1 LOAD call on 429, got {:?}",
+        rate_limited.calls()
+    );
+
+    // 5. Third list (and --force) skips Cloud Code during cooldown and still serves stale numbers.
+    let third = rows(&run_against_429(&["list", "--json"]));
+    let a3 = row(&third, "a");
+    assert!(
+        a3.get("error").is_none_or(Value::is_null),
+        "expected stale cache during cooldown: {a3}"
+    );
+    used(&a3["usage"]["primary"]["used_percent"], 80.0);
+    used(&a3["usage"]["secondary"]["used_percent"], 20.0);
+    used(&a3["usage"]["gemini"]["primary"]["used_percent"], 10.0);
+    used(&a3["usage"]["gemini"]["secondary"]["used_percent"], 20.0);
+    assert_eq!(
+        rate_limited.calls().len(),
+        calls_after_second,
+        "third list must make zero new Cloud Code calls during cooldown"
+    );
+
+    let forced = rows(&run_against_429(&["list", "--json", "--force"]));
+    let a4 = row(&forced, "a");
+    assert!(
+        a4.get("error").is_none_or(Value::is_null),
+        "expected stale cache during cooldown with --force: {a4}"
+    );
+    used(&a4["usage"]["primary"]["used_percent"], 80.0);
+    assert_eq!(
+        rate_limited.calls().len(),
+        calls_after_second,
+        "list --force must also make zero new Cloud Code calls during cooldown"
+    );
 }

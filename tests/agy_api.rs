@@ -64,11 +64,14 @@ fn scripts() -> Vec<(&'static str, Vec<MockResponse>)> {
     ]
 }
 
+async fn server_with_replies(path: &'static str, replies: Vec<MockResponse>) -> AgyServer {
+    let mut all = scripts();
+    all.iter_mut().find(|(route, _)| *route == path).unwrap().1 = replies;
+    AgyServer::start(all).await
+}
+
 async fn server_with(path: &'static str, status: StatusCode, body: Value) -> AgyServer {
-    let mut replies = scripts();
-    replies.iter_mut().find(|(route, _)| *route == path).unwrap().1 =
-        vec![MockResponse::json(status, body)];
-    AgyServer::start(replies).await
+    server_with_replies(path, vec![MockResponse::json(status, body)]).await
 }
 
 fn endpoints(servers: &[&AgyServer]) -> Endpoints {
@@ -292,7 +295,7 @@ async fn agy_api_13_rate_limit_on_any_call_does_not_fall_back() {
     for path in [LOAD, MODELS, SUMMARY] {
         let a = server_with(path, StatusCode::TOO_MANY_REQUESTS, json!({})).await;
         let b = AgyServer::start(scripts()).await;
-        assert!(matches!(fetch_quota(&client(), &endpoints(&[&a, &b]), "tok").await, Err(ApiError::RateLimited)), "route {path}");
+        assert!(matches!(fetch_quota(&client(), &endpoints(&[&a, &b]), "tok").await, Err(ApiError::RateLimited { .. })), "route {path}");
         assert!(b.calls().is_empty(), "route {path}");
     }
 }
@@ -440,5 +443,166 @@ fn usage_info_copies_disabled_for_every_window() {
     let gemini = &usage.additional_limits[0];
     for window in [&usage.primary, &usage.secondary, &gemini.primary, &gemini.secondary] {
         assert!(window.as_ref().unwrap().disabled);
+    }
+}
+
+#[test]
+fn agy_api_23_summary_epoch_reset_is_none() {
+    let buckets = parse_summary(&json!({
+        "groups": [{"displayName": "G", "buckets": [
+            {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1, "resetTime": "1970-01-01T00:00:00Z"}
+        ]}]
+    }));
+    assert_eq!(buckets.len(), 1);
+    near(buckets[0].remaining_percent, 100.0);
+    assert_eq!(buckets[0].resets_at, None);
+}
+
+#[test]
+fn agy_api_24_model_epoch_reset_keeps_percent() {
+    let models = parse_models(&json!({
+        "models": {"gemini-x": {"quotaInfo": {"remainingFraction": 0.5, "resetTime": "1970-01-01T00:00:00Z"}}}
+    }));
+    assert_eq!(models.len(), 1);
+    near(models[0].remaining_percent, 50.0);
+    assert_eq!(models[0].resets_at, None);
+}
+
+#[test]
+fn agy_api_25_model_epoch_reset_without_fraction_is_skipped() {
+    let models = parse_models(&json!({
+        "models": {"gemini-x": {"quotaInfo": {"resetTime": "1970-01-01T00:00:00Z"}}}
+    }));
+    assert!(models.is_empty(), "expected empty models, got {models:?}");
+}
+
+#[test]
+fn agy_api_26_reset_year_2000_boundary() {
+    let bucket_with = |reset: &str| {
+        parse_summary(&json!({
+            "groups": [{"displayName": "G", "buckets": [
+                {"bucketId": "gemini-5h", "window": "5h", "remainingFraction": 1, "resetTime": reset}
+            ]}]
+        }))
+    };
+    let at_2000 = bucket_with("2000-01-01T00:00:00Z");
+    assert_eq!(at_2000.len(), 1);
+    assert_eq!(at_2000[0].resets_at, Some(946684800));
+    let before_2000 = bucket_with("1999-12-31T23:59:59Z");
+    assert_eq!(before_2000.len(), 1);
+    assert_eq!(before_2000[0].resets_at, None);
+}
+
+#[tokio::test]
+async fn agy_api_27_rate_limit_reads_retry_after() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = server_with_replies(
+        LOAD,
+        vec![MockResponse::json_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({}),
+            &[("retry-after", "120")],
+        )],
+    )
+    .await;
+    let mut ep = endpoints(&[&server]);
+    ep.source = QuotaSource::Cli;
+    let err = fetch_quota(&client(), &ep, "tok").await.unwrap_err();
+    assert!(
+        matches!(err, ApiError::RateLimited { retry_after: Some(120) }),
+        "expected RateLimited {{ retry_after: Some(120) }}, got {err:?}"
+    );
+    assert_eq!(err.to_string(), "rate limited");
+    let load_calls = server.calls().into_iter().filter(|c| c.path == LOAD).count();
+    assert_eq!(load_calls, 1);
+}
+
+#[tokio::test]
+async fn agy_api_28_rate_limit_retry_after_absent_or_date_is_none() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let absent = server_with(LOAD, StatusCode::TOO_MANY_REQUESTS, json!({})).await;
+    let mut ep = endpoints(&[&absent]);
+    ep.source = QuotaSource::Cli;
+    let err = fetch_quota(&client(), &ep, "tok").await.unwrap_err();
+    assert!(
+        matches!(err, ApiError::RateLimited { retry_after: None }),
+        "absent header: expected retry_after None, got {err:?}"
+    );
+
+    let http_date = server_with_replies(
+        LOAD,
+        vec![MockResponse::json_with_headers(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({}),
+            &[("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT")],
+        )],
+    )
+    .await;
+    let mut ep = endpoints(&[&http_date]);
+    ep.source = QuotaSource::Cli;
+    let err = fetch_quota(&client(), &ep, "tok").await.unwrap_err();
+    assert!(
+        matches!(err, ApiError::RateLimited { retry_after: None }),
+        "HTTP-date header: expected retry_after None, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn agy_api_29_cli_base_retries_transient_then_succeeds() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = server_with_replies(
+        LOAD,
+        vec![
+            MockResponse::json(StatusCode::SERVICE_UNAVAILABLE, json!({})),
+            ok(fixture(LOAD_PROD)),
+        ],
+    )
+    .await;
+    let mut ep = endpoints(&[&server]);
+    ep.source = QuotaSource::Cli;
+    let result = fetch_quota(&client(), &ep, "tok").await.unwrap();
+    assert_eq!(result.base_used, server.base);
+    assert_eq!(result.code_assist, parse_load_code_assist(&fixture(LOAD_PROD)));
+    let load_calls = server.calls().into_iter().filter(|c| c.path == LOAD).count();
+    assert_eq!(load_calls, 2);
+}
+
+#[tokio::test]
+async fn agy_api_30_cli_base_gives_up_after_three_attempts() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let server = server_with(LOAD, StatusCode::SERVICE_UNAVAILABLE, json!({})).await;
+    let mut ep = endpoints(&[&server]);
+    ep.source = QuotaSource::Cli;
+    let result = fetch_quota(&client(), &ep, "tok").await;
+    assert!(
+        matches!(result, Err(ApiError::Http { status: 503, .. })),
+        "expected Http 503, got {result:?}"
+    );
+    let load_calls = server.calls().into_iter().filter(|c| c.path == LOAD).count();
+    assert_eq!(load_calls, 3);
+}
+
+#[tokio::test]
+async fn agy_api_31_no_retry_on_client_errors() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    for status in [
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let server = server_with(LOAD, status, json!({})).await;
+        let mut ep = endpoints(&[&server]);
+        ep.source = QuotaSource::Cli;
+        let result = fetch_quota(&client(), &ep, "tok").await;
+        match status {
+            StatusCode::UNAUTHORIZED => assert!(matches!(result, Err(ApiError::Unauthorized))),
+            StatusCode::FORBIDDEN => assert!(matches!(result, Err(ApiError::Forbidden { .. }))),
+            StatusCode::TOO_MANY_REQUESTS => {
+                assert!(matches!(result, Err(ApiError::RateLimited { .. })))
+            }
+            _ => unreachable!(),
+        }
+        let load_calls = server.calls().into_iter().filter(|c| c.path == LOAD).count();
+        assert_eq!(load_calls, 1, "status {status} must not be retried");
     }
 }

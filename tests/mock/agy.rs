@@ -86,8 +86,7 @@ async fn handler(
     };
     let reply = if script.len() > 1 { script.pop_front() } else { script.front().cloned() };
     match reply {
-        Some(MockResponse::Json(status, body)) => (status, axum::Json(body)).into_response(),
-        Some(MockResponse::Text(status, body)) => (status, body).into_response(),
+        Some(reply) => reply.into_response(),
         None => (StatusCode::INTERNAL_SERVER_ERROR, "empty script").into_response(),
     }
 }

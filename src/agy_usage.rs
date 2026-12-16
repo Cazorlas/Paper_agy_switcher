@@ -30,6 +30,16 @@ pub fn cache_key(source: crate::config::QuotaSource, alias: &str) -> String {
 }
 
 pub async fn fetch_alias(alias: &str, force: bool) -> Result<usage::UsageInfo> {
+    let endpoints = agy_api::Endpoints::from_env();
+    let cache_key = cache_key(endpoints.source, alias);
+    if let Some(until) = cache::cooldown_until(&cache_key) {
+        if let Some(stale) = cache::get_stale(&cache_key) {
+            return Ok(stale);
+        }
+        let now = u64::try_from(auth::now_unix_secs()).unwrap_or(0);
+        let remaining = until.saturating_sub(now);
+        anyhow::bail!("rate limited; retry after {remaining}s");
+    }
     let store = store()?;
     let mut blob = store.profile_blob(alias)?;
     let original_profile = blob.clone();
@@ -39,8 +49,6 @@ pub async fn fetch_alias(alias: &str, force: bool) -> Result<usage::UsageInfo> {
         }
     }
     let client = crate::auth::build_http_client()?;
-    let endpoints = agy_api::Endpoints::from_env();
-    let cache_key = cache_key(endpoints.source, alias);
     let expired = !agy_store::access_token_valid(&blob, Utc::now())?;
     if expired {
         let value: Value = serde_json::from_slice(&blob).context("invalid saved credential")?;
@@ -63,7 +71,19 @@ pub async fn fetch_alias(alias: &str, force: bool) -> Result<usage::UsageInfo> {
     }
     let value: Value = serde_json::from_slice(&blob).context("invalid saved credential")?;
     let token = value["token"]["access_token"].as_str().context("missing access token")?;
-    let quota = agy_api::fetch_quota(&client, &endpoints, token).await?;
+    let quota = match agy_api::fetch_quota(&client, &endpoints, token).await {
+        Ok(quota) => quota,
+        Err(agy_api::ApiError::RateLimited { retry_after }) => {
+            let now = u64::try_from(auth::now_unix_secs()).unwrap_or(0);
+            let wait = retry_after.unwrap_or(300).clamp(60, 3600);
+            cache::set_cooldown(&cache_key, now.saturating_add(wait));
+            if let Some(stale) = cache::get_stale(&cache_key) {
+                return Ok(stale);
+            }
+            return Err(anyhow::Error::from(agy_api::ApiError::RateLimited { retry_after }));
+        }
+        Err(error) => return Err(anyhow::Error::from(error)),
+    };
     let mut result = agy_api::usage_info(&quota);
     result.fetched_at = Some(auth::now_unix_secs());
     cache::put(&cache_key, &result);
